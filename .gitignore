@@ -1,0 +1,48 @@
+# Secrets
+.env
+.env.*
+kaggle.json
+
+# Python
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+
+# Node / frontend build (make_bundle.py builds dist)
+node_modules/
+frontend/dist/
+
+# Model and cache folders (links to D:\Voice-AI, or downloaded)
+hf_cache
+torch_cache
+whisper_models
+xtts_models
+.cache/
+
+# Jobs, uploads and generated files
+dubbing/work/
+uploads/
+outputs/
+voice_studio/outputs/
+voice_studio/voices/
+colab/upload_to_drive/
+
+# Media
+*.mp4
+*.mkv
+*.mov
+*.webm
+*.mp3
+*.wav
+*.m4a
+*.flac
+*.srt
+*.vtt
+
+# Editors and OS
+.vscode/
+.idea/
+.claude/
+Thumbs.db
+.DS_Store
