@@ -171,13 +171,25 @@ for name, note in (('HF_TOKEN', 'speaker detection is skipped'),):
     else:
         print(f'No {name} secret: {note}.')
 
-# ctranslate2 (Whisper) needs the CUDA libraries that came with torch.
-import importlib.util
-libs = []
-for mod in ('nvidia.cudnn', 'nvidia.cublas'):
-    spec = importlib.util.find_spec(mod)
-    if spec and spec.submodule_search_locations:
-        libs.append(str(Path(list(spec.submodule_search_locations)[0]) / 'lib'))
+# Whisper (ctranslate2 4.x) is built for CUDA 12: it needs libcublas.so.12 and cuDNN 9.
+# Usually torch brought them. Newer machines ship torch with CUDA 13 instead: then CUDA 12's
+# libraries go into a folder of their own (installed next to torch, they could replace
+# torch's cuDNN and break OmniVoice and Demucs on the GPU).
+import glob, site
+def cuda_lib_dirs(roots, names=('libcublas.so.12', 'libcudnn.so.9')):
+    return sorted({str(Path(p).parent) for root in roots for name in names
+                   for p in glob.glob(f'{root}/nvidia/**/{name}', recursive=True)})
+libs = cuda_lib_dirs(site.getsitepackages())
+if not cuda_lib_dirs(site.getsitepackages(), ('libcublas.so.12',)):
+    CU12 = Path('/kaggle/temp/cu12libs')
+    if not cuda_lib_dirs([CU12], ('libcublas.so.12',)):
+        print('No CUDA 12 cuBLAS on this machine (Whisper needs it): installing it (about 1 min)...')
+        r = subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', '--target', str(CU12),
+                            'nvidia-cublas-cu12', 'nvidia-cudnn-cu12==9.*'], capture_output=True, text=True)
+        if r.returncode != 0:
+            print((r.stdout + r.stderr)[-3000:])
+            raise SystemExit('Installing the CUDA 12 libraries failed: send the text above to Claude.')
+    libs = cuda_lib_dirs([CU12])
 env['LD_LIBRARY_PATH'] = ':'.join(libs + [env.get('LD_LIBRARY_PATH', '')])
 env.update({
     'CUDA_VISIBLE_DEVICES': '0',
@@ -196,6 +208,7 @@ for pattern in ('colab.colab_server', 'cloudflared tunnel', 'dubbing/dub.py'):  
 time.sleep(1)
 smoke = """
 import numpy as np, torch, torchaudio
+print('torch', torch.__version__, 'CUDA', torch.version.cuda)
 from faster_whisper import WhisperModel
 m = WhisperModel('tiny', device='cuda', compute_type='float16')
 list(m.transcribe(np.zeros(16000, dtype=np.float32))[0])
@@ -207,6 +220,7 @@ print('ok')
 r = subprocess.run([sys.executable, '-c', smoke], env=env, capture_output=True, text=True, cwd='/kaggle/temp')
 if r.stdout.strip().splitlines()[-1:] != ['ok']:
     print((r.stdout + r.stderr)[-3000:])
+    print('CUDA libraries given to Whisper:', libs)
     raise SystemExit('A part of the studio does not work on this Kaggle session: send the text above to Claude.')
 filters = subprocess.run(['ffmpeg', '-hide_banner', '-filters'], capture_output=True, text=True).stdout
 if ' ass ' not in filters:

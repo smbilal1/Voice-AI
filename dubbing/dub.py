@@ -1213,15 +1213,18 @@ HEAR_BUSY_WAITS = [0, 30, 60, 120]
 # ChatGPT listens with its audio models (Chat Completions with audio input). They do not take
 # a JSON schema, so the answer's JSON is read from the text. Shown Whisper's text for each
 # line, gpt-audio-1.5 mostly copied it, mistakes and all ("pura ghada koon" for "bura bhala
-# kahun"); given only the audio it heard the line right. So it gets no Whisper text per line.
+# kahun"); given only the audio it heard the line right. So it gets no Whisper text at all: given
+# the whole script "for names only", it copied that too, Whisper's nonsense words included. And it
+# hears one line per request: with several clips in one request its answers slid onto the wrong
+# lines (line 2 got the end of line 1, line 3 got line 2...).
 OPENAI_HEAR_MODELS = list(dict.fromkeys(
     [m for m in [os.environ.get("OPENAI_HEAR_MODEL")] if m] + ["gpt-audio-1.5", "gpt-audio", "gpt-4o-audio-preview"]))
-OPENAI_HEAR_BATCH_SECONDS = 60
-OPENAI_HEAR_PROMPT = """You are writing the exact transcript of an Urdu video, line by line. After this
-message comes one audio clip per line, each preceded by its line id. People mix English words
+OPENAI_HEAR_WORKERS = 6
+OPENAI_HEAR_PROMPT = """You are writing the exact transcript of one line of an Urdu video (a Pakistani
+drama, vlog or show). After this message comes the line's audio clip. People mix English words
 and phrases into their Urdu ("I hate you", "feel free", "hurt karun").
 
-For each clip, listen and write exactly what is said, word for word, in spoken order:
+Listen and write exactly what is said in the clip, word for word, in spoken order:
 "words": one entry per spoken word, each with
 - "urdu": the word in Urdu script; a word said in English stays English, in Latin letters
   ("hate", "free"). Never Hindi (Devanagari) script.
@@ -1230,16 +1233,13 @@ For each clip, listen and write exactly what is said, word for word, in spoken o
 Do not translate, summarise, tidy up or drop words; keep repetitions, fillers and
 stammers. Add the punctuation the speaker's voice gives (comma, full stop, question mark) to
 the end of the "urdu" word it follows ("کروں،", "ہے۔", "you,").
-If a clip has no clear speech (music, noise), give "words": [].
+Write only what you hear in this clip: nothing from before or after it, nothing guessed.
+If the clip has no clear speech (music, noise), give "words": [].
 "singing": true only if the clip is just singing (a song, lyrics) with nobody speaking. If
 anyone speaks in the clip, even over a song playing behind, it is false. When unsure, false.
 
-For names and the topic only, the script as a speech recogniser heard it (it has mistakes,
-and it often turns English said in the video into Urdu; trust the audio over it):
-{script}
-
 Answer with JSON only, no other text:
-{{"lines": [{{"id": 1, "words": [{{"urdu": "...", "roman": "..."}}], "singing": false}}]}}"""
+{"words": [{"urdu": "...", "roman": "..."}], "singing": false}"""
 
 
 def _hear_batches(rows, seconds):
@@ -1284,10 +1284,25 @@ def _latin_marks(word):
     return word
 
 
-def openai_hear(batch, audio, sr, script, timeout=240):
-    """ChatGPT listens to a batch of lines: [{id, urdu, roman, singing, pairs}], pairs being
-    [(urdu word, roman word), ...] in spoken order (used to time each word). RuntimeError when
-    no audio model answers."""
+def openai_hear(batch, audio, sr, script=None, timeout=240):
+    """ChatGPT listens to a batch of lines, one request per line (in parallel):
+    [{id, urdu, roman, singing, pairs}], pairs being [(urdu word, roman word), ...] in spoken
+    order (used to time each word). `script` is not used (see OPENAI_HEAR_MODELS). RuntimeError
+    when no audio model answers any line."""
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(OPENAI_HEAR_WORKERS) as pool:
+        results = list(pool.map(lambda r: _openai_hear_one(r, audio, sr, timeout), batch))
+    out = [x for x in results if not isinstance(x, RuntimeError)]
+    if not out and results:
+        raise results[0]
+    if len(out) < len(results):
+        log.warning("ChatGPT could not listen to %d of %d lines", len(results) - len(out), len(results))
+    log.info("ChatGPT listened to lines %s-%s", batch[0]["id"], batch[-1]["id"])
+    return out
+
+
+def _openai_hear_one(r, audio, sr, timeout):
+    """One line heard by ChatGPT ({id, urdu, roman, singing, pairs}), or the RuntimeError."""
     import base64
     import json
     import urllib.error
@@ -1296,11 +1311,9 @@ def openai_hear(batch, audio, sr, script, timeout=240):
     key = os.environ.get("OPENAI_API_KEY")
     if not key:
         raise RuntimeError("OPENAI_API_KEY is not set in .env")
-    content = [{"type": "text", "text": OPENAI_HEAR_PROMPT.format(script=script)}]
-    for r in batch:
-        content.append({"type": "text", "text": f'Line {r["id"]}:'})
-        content.append({"type": "input_audio", "input_audio": {
-            "data": base64.b64encode(_clip_wav(audio, sr, r)).decode(), "format": "wav"}})
+    content = [{"type": "text", "text": OPENAI_HEAR_PROMPT},
+               {"type": "input_audio", "input_audio": {
+                   "data": base64.b64encode(_clip_wav(audio, sr, r)).decode(), "format": "wav"}}]
     error = None
     for model in OPENAI_HEAR_MODELS:
         body = {"model": model, "modalities": ["text"], "temperature": 0,
@@ -1321,21 +1334,22 @@ def openai_hear(batch, audio, sr, script, timeout=240):
             log.warning(error)
             if e.code in (400, 404, 429, 500, 502, 503):
                 continue
-            raise RuntimeError(error) from None
-        except (TimeoutError, urllib.error.URLError, ValueError, KeyError, IndexError) as e:
+            return RuntimeError(error)
+        except (TimeoutError, urllib.error.URLError, ValueError, KeyError, IndexError, AttributeError) as e:
             error = f"{model}: {e!r}"
-            log.warning("ChatGPT could not listen (%s)", error)
+            log.warning("ChatGPT could not listen to line %s (%s)", r["id"], error)
             continue
-        out = []
-        for item in answer.get("lines") or []:
-            pairs = [((w.get("urdu") or "").strip(), (w.get("roman") or "").strip())
-                     for w in item.get("words") or [] if isinstance(w, dict)]
-            pairs = [(_latin_marks(u), ro or u) for u, ro in pairs if u]
-            out.append({"id": item.get("id"), "singing": bool(item.get("singing")), "pairs": pairs,
-                        "urdu": " ".join(u for u, _ in pairs), "roman": " ".join(ro for _, ro in pairs)})
-        log.info("ChatGPT listened to lines %s-%s (%s)", batch[0]["id"], batch[-1]["id"], model)
-        return out
-    raise RuntimeError(error or "No OpenAI audio model available")
+        if not isinstance(answer, dict):
+            error = f"{model}: answer was not a JSON object"
+            continue
+        if isinstance(answer.get("lines"), list):      # answered in the old many-lines shape
+            answer = (answer["lines"] or [{}])[0]
+        pairs = [((w.get("urdu") or "").strip(), (w.get("roman") or "").strip())
+                 for w in answer.get("words") or [] if isinstance(w, dict)]
+        pairs = [(_latin_marks(u), ro or u) for u, ro in pairs if u]
+        return {"id": r["id"], "singing": bool(answer.get("singing")), "pairs": pairs,
+                "urdu": " ".join(u for u, _ in pairs), "roman": " ".join(ro for _, ro in pairs)}
+    return RuntimeError(error or "No OpenAI audio model available")
 
 
 def gemini_hear(batch, audio, sr, script):
@@ -1391,9 +1405,10 @@ def hear_lines(d, rows, songs_only=False, provider=None):
         return None, []
 
     from concurrent.futures import ThreadPoolExecutor
-    seconds = OPENAI_HEAR_BATCH_SECONDS if order[0] == "openai" else HEAR_BATCH_SECONDS
-    batches = _hear_batches(rows, seconds)
-    with ThreadPoolExecutor(max_workers=4 if order[0] == "openai" else 1) as pool:
+    # ChatGPT: each line is its own request inside openai_hear (in parallel), so a batch is only
+    # a group of lines; Gemini hears a batch's lines in one request.
+    batches = _hear_batches(rows, 300 if order[0] == "openai" else HEAR_BATCH_SECONDS)
+    with ThreadPoolExecutor(max_workers=1) as pool:
         answers = list(pool.map(lambda b: listen(b, order), batches))
     record, changed = {}, 0
     for batch, (who, answer) in zip(batches, answers):
